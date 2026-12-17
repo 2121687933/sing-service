@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import array
 import ast
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -41,7 +43,20 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 SOURCES = ("netease", "joox", "kuwo", "kugou", "qishui")
 GDSTUDIO_SOURCES = {"netease": "netease", "joox": "joox"}
 CACHE_LIMIT = 200
-SERVICE_VERSION = "1.3.0"
+SERVICE_VERSION = "1.5.0"
+
+# 副歌（高潮）自动检测：按音频能量找最像副歌的一整段，长度跟着它走
+CHORUS_MIN_SECONDS = 8.0
+CHORUS_MAX_SECONDS = 120.0
+CHORUS_HARD_MAX = 180.0
+CHORUS_FALLBACK_SECONDS = 40.0
+# 唱整首时的最长时长；超长歌只唱前 10 分钟，避免换声/分离跑太久
+FULL_MAX_SECONDS = 600.0
+
+try:  # 有 numpy 时快得多；没有也能用纯 Python 跑
+    import numpy as _np
+except Exception:  # noqa: BLE001
+    _np = None
 
 app = FastAPI(title="sing-service", version=SERVICE_VERSION)
 _job_lock = threading.Lock()
@@ -174,6 +189,177 @@ def _duration(path: Path) -> float:
         return float(out.strip().splitlines()[0])
     except Exception:
         return 0.0
+
+
+def _decode_pcm(src: Path, sr: int = 8000) -> bytes:
+    proc = subprocess.run(
+        [FFMPEG, "-v", "error", "-i", str(src), "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"],
+        capture_output=True,
+        timeout=120,
+        env=_env(),
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or b"").decode("utf-8", "replace").strip()[-400:]
+        raise RuntimeError(f"解码音频失败：{detail}")
+    return proc.stdout or b""
+
+
+def _rms_frames(pcm_bytes: bytes, sr: int = 8000, frame_s: float = 0.25, hop_s: float = 0.125) -> tuple[list[float], float]:
+    frame = max(1, int(sr * frame_s))
+    hop = max(1, int(sr * hop_s))
+    if _np is not None:
+        samples = _np.frombuffer(pcm_bytes, dtype=_np.int16).astype(_np.float32) / 32768.0
+        if len(samples) < frame:
+            return [], hop_s
+        prefix = _np.concatenate(([0.0], _np.cumsum(samples * samples, dtype=_np.float64)))
+        starts = _np.arange(0, len(samples) - frame + 1, hop, dtype=_np.int64)
+        rms = _np.sqrt((prefix[starts + frame] - prefix[starts]) / frame)
+        return rms.astype(float).tolist(), hop_s
+    pcm = array.array("h")
+    pcm.frombytes(pcm_bytes[: len(pcm_bytes) // 2 * 2])
+    if len(pcm) < frame:
+        return [], hop_s
+    out: list[float] = []
+    for start in range(0, len(pcm) - frame + 1, hop):
+        chunk = pcm[start:start + frame]
+        acc = sum(v * v for v in chunk)
+        out.append(math.sqrt(acc / frame) / 32768.0)
+    return out, hop_s
+
+
+def _percentile(sorted_values: list[float], q: float) -> float:
+    if not sorted_values:
+        return 0.0
+    pos = (len(sorted_values) - 1) * max(0.0, min(1.0, q))
+    lo = int(math.floor(pos))
+    hi = min(len(sorted_values) - 1, lo + 1)
+    if lo == hi:
+        return float(sorted_values[lo])
+    return float(sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (pos - lo))
+
+
+def _moving_avg(values: list[float], win: int) -> list[float]:
+    n = len(values)
+    if n == 0:
+        return []
+    win = max(1, win)
+    if win <= 1:
+        return list(values)
+    half = win // 2
+    prefix = [0.0]
+    for value in values:
+        prefix.append(prefix[-1] + value)
+    out: list[float] = []
+    for i in range(n):
+        a = max(0, i - half)
+        b = min(n, i + half + 1)
+        out.append((prefix[b] - prefix[a]) / (b - a))
+    return out
+
+
+def detect_chorus(src: Path, max_seconds: float = CHORUS_MAX_SECONDS) -> dict[str, float]:
+    """用响度包络找全曲最像副歌（高潮）的连续段，长度跟着副歌走。
+
+    返回 {"start": 秒, "seconds": 秒, "end": 秒}；找不到就退回固定片段。
+    """
+    duration = _duration(src)
+    max_seconds = max(10.0, min(CHORUS_HARD_MAX, float(max_seconds or CHORUS_MAX_SECONDS)))
+
+    def fallback() -> dict[str, float]:
+        if duration <= 0:
+            return {"start": 0.0, "seconds": min(CHORUS_FALLBACK_SECONDS, max_seconds), "end": min(CHORUS_FALLBACK_SECONDS, max_seconds)}
+        want = min(duration, max_seconds, max(5.0, min(CHORUS_FALLBACK_SECONDS, duration * 0.5)))
+        start_at = min(max(0.0, duration * 0.3), max(0.0, duration - want))
+        return {"start": round(start_at, 2), "seconds": round(want, 2), "end": round(start_at + want, 2)}
+
+    if duration <= 0:
+        return fallback()
+    try:
+        pcm = _decode_pcm(src)
+        rms, hop = _rms_frames(pcm)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[music] 副歌检测解码失败，退回固定片段：{type(exc).__name__}: {exc}", flush=True)
+        return fallback()
+    n = len(rms)
+    if n < int(8.0 / max(hop, 1e-6)):
+        return fallback()
+
+    smooth = _moving_avg(rms, max(1, int(round(2.0 / hop))))
+    ordered = sorted(smooth)
+    p50 = _percentile(ordered, 0.50)
+    p95 = _percentile(ordered, 0.95)
+    span = max(p95 - p50, 1e-6)
+    high = p50 + 0.45 * span
+    low = p50 + 0.15 * span
+
+    runs: list[list[int]] = []
+    i = 0
+    while i < n:
+        if smooth[i] >= high:
+            j = i + 1
+            while j < n and smooth[j] >= high:
+                j += 1
+            runs.append([i, j])
+            i = j
+        else:
+            i += 1
+    if not runs:
+        peak = max(range(n), key=lambda k: smooth[k])
+        runs = [[peak, peak + 1]]
+
+    gap = max(1, int(round(2.5 / hop)))
+    merged: list[list[int]] = []
+    for a, b in runs:
+        if merged and a - merged[-1][1] <= gap:
+            merged[-1][1] = b
+        else:
+            merged.append([a, b])
+
+    max_expand = max(1, int(round(8.0 / hop)))
+    segments: list[list[int]] = []
+    for a, b in merged:
+        left, right = a, b
+        while left > 0 and (a - left) < max_expand and smooth[left - 1] >= low:
+            left -= 1
+        while right < n and (right - b) < max_expand and smooth[right] >= low:
+            right += 1
+        if (right - left) * hop >= CHORUS_MIN_SECONDS:
+            segments.append([left, right])
+    if not segments:
+        peak = max(range(n), key=lambda k: smooth[k])
+        half = max(1, int(round(min(20.0, max_seconds / 2) / hop)))
+        segments = [[max(0, peak - half), min(n, peak + half + 1)]]
+
+    def excess(a: int, b: int) -> float:
+        total = 0.0
+        for k in range(a, b):
+            value = smooth[k] - p50
+            if value > 0:
+                total += value
+        return total * hop
+
+    def fit(a: int, b: int) -> tuple[int, int]:
+        max_len = max(1, int(max_seconds / hop))
+        if b - a <= max_len:
+            return a, b
+        best_a = a
+        best_score = sum(max(0.0, smooth[k] - p50) for k in range(a, a + max_len))
+        cur = best_score
+        for k in range(a + 1, b - max_len + 1):
+            cur += max(0.0, smooth[k + max_len - 1] - p50) - max(0.0, smooth[k - 1] - p50)
+            if cur > best_score:
+                best_score = cur
+                best_a = k
+        return best_a, best_a + max_len
+
+    best = max(segments, key=lambda seg: excess(seg[0], seg[1]))
+    a, b = fit(best[0], best[1])
+    start_at = max(0.0, a * hop)
+    seconds = min(max_seconds, max(0.0, (b - a) * hop), max(0.0, duration - start_at))
+    if seconds < 5.0:
+        return fallback()
+    print(f"[music] 副歌检测 {src.name}: start={start_at:.1f}s seconds={seconds:.1f}s", flush=True)
+    return {"start": round(start_at, 2), "seconds": round(seconds, 2), "end": round(start_at + seconds, 2)}
 
 
 def _norm(text: str) -> str:
@@ -648,9 +834,17 @@ def _cache_key(
     pitch: float,
     voice: str,
     start: float | None = None,
+    chorus: bool = False,
+    max_seconds: float = CHORUS_MAX_SECONDS,
+    full: bool = False,
 ) -> str:
-    start_part = "" if start is None else f"{round(float(start), 3)}"
-    raw = f"{song['source']}|{song['id']}|{seconds}|{ratio}|{pitch}|{voice}|{start_part}"
+    if full:
+        raw = f"{song['source']}|{song['id']}|full|{FULL_MAX_SECONDS:g}|{pitch}|{voice}"
+    elif chorus and start is None:
+        raw = f"{song['source']}|{song['id']}|chorus|{round(float(max_seconds), 1)}|{pitch}|{voice}"
+    else:
+        start_part = "" if start is None else f"{round(float(start), 3)}"
+        raw = f"{song['source']}|{song['id']}|{seconds}|{ratio}|{pitch}|{voice}|{start_part}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
@@ -674,9 +868,15 @@ def produce(
     voice: str,
     refresh: bool = False,
     start: float | None = None,
+    chorus: bool = False,
+    max_seconds: float = CHORUS_MAX_SECONDS,
+    full: bool = False,
 ) -> dict[str, Any]:
     WORK.mkdir(parents=True, exist_ok=True)
     CACHE.mkdir(parents=True, exist_ok=True)
+    full = bool(full)
+    auto_chorus = bool(chorus) and start is None and not full
+    max_seconds = max(10.0, min(CHORUS_HARD_MAX, float(max_seconds or CHORUS_MAX_SECONDS)))
 
     cands = search_songs(name)
     ranked = rank_candidates(cands, name)
@@ -686,7 +886,7 @@ def produce(
     song: dict[str, str] | None = None
     url = ""
     for cand in ranked[:6]:
-        cand_key = _cache_key(cand, seconds, ratio, pitch, voice, start)
+        cand_key = _cache_key(cand, seconds, ratio, pitch, voice, start, chorus=chorus, max_seconds=max_seconds, full=full)
         cand_final = CACHE / f"{cand_key}.mp3"
         cand_meta_path = CACHE / f"{cand_key}.json"
         if cand_final.exists() and not refresh:
@@ -710,7 +910,7 @@ def produce(
     if song is None:
         raise HTTPException(status_code=502, detail=f"《{name}》拿不到播放地址，换个歌名试试")
 
-    key = _cache_key(song, seconds, ratio, pitch, voice, start)
+    key = _cache_key(song, seconds, ratio, pitch, voice, start, chorus=chorus, max_seconds=max_seconds, full=full)
     final = CACHE / f"{key}.mp3"
     meta_path = CACHE / f"{key}.json"
 
@@ -741,7 +941,26 @@ def produce(
         _forget_url(song)
         raise HTTPException(status_code=502, detail="下载到的音频太小，可能被限流了")
 
-    start_at = cut_clip(raw, job / "clip.wav", seconds, ratio, start=start)
+    if full:
+        duration = _duration(raw)
+        if duration <= 0:
+            raise RuntimeError("读不出这首歌的时长")
+        clip_start = 0.0
+        clip_seconds = min(duration, FULL_MAX_SECONDS)
+        mode = "full"
+    else:
+        clip_seconds = max(5.0, min(180.0, float(seconds)))
+        mode = "fixed"
+        clip_start = start
+        if auto_chorus:
+            found = detect_chorus(raw, max_seconds=max_seconds)
+            if found:
+                clip_start = found["start"]
+                clip_seconds = found["seconds"]
+                mode = "chorus"
+            else:
+                clip_start = None
+    start_at = cut_clip(raw, job / "clip.wav", clip_seconds, ratio, start=clip_start)
     vocals, inst = separate_vocals(job / "clip.wav", job)
     swapped = convert_voice(vocals, job, voice, pitch)
     tmp_out = job / "final.mp3"
@@ -761,6 +980,9 @@ def produce(
         "pitch": pitch,
         "seconds": round(_duration(final), 2),
         "start_at": round(start_at, 2),
+        "clip_start": round(start_at, 2),
+        "clip_seconds": round(clip_seconds, 2),
+        "mode": mode,
         "size": final.stat().st_size,
         "elapsed": round(time.time() - started, 1),
         "from": "sing-service",
@@ -780,6 +1002,9 @@ def health() -> dict[str, Any]:
         "sources": [src for src in SOURCES if src not in _dead_sources],
         "rvc": RVC_EXE.exists(),
         "ffmpeg": shutil.which(FFMPEG) is not None,
+        "auto_chorus": True,
+        "chorus_max_seconds": CHORUS_MAX_SECONDS,
+        "full_max_seconds": FULL_MAX_SECONDS,
         "voices_dir": str(RVC_DATA / "models" / "voices"),
         "cache_files": len(list(CACHE.glob("*.mp3"))) if CACHE.exists() else 0,
     }
@@ -804,23 +1029,33 @@ def sing(
     voice: str = "xilian",
     refresh: bool = False,
     start: float | None = None,
+    chorus: bool = False,
+    max_seconds: float = CHORUS_MAX_SECONDS,
+    full: bool = False,
 ) -> FileResponse:
     if not name.strip():
         raise HTTPException(status_code=400, detail="歌名不能为空")
     seconds = max(5.0, min(180.0, float(seconds)))
     ratio = max(0.0, min(0.95, float(ratio)))
     pitch = max(-24.0, min(24.0, float(pitch)))
+    max_seconds = max(10.0, min(CHORUS_HARD_MAX, float(max_seconds)))
     if start is not None:
         start = max(0.0, float(start))
+    full = bool(full)
     if not _job_lock.acquire(timeout=600):
         raise HTTPException(status_code=429, detail="上一首还在录，稍等一下")
     try:
-        meta = produce(name.strip(), seconds, ratio, pitch, voice or "xilian", refresh, start=start)
-        target = CACHE / f"{_cache_key({'source': meta['source'], 'id': meta['id']}, seconds, ratio, pitch, voice, start)}.mp3"
+        meta = produce(name.strip(), seconds, ratio, pitch, voice or "xilian", refresh, start=start, chorus=chorus, max_seconds=max_seconds, full=full)
+        target = CACHE / f"{_cache_key({'source': meta['source'], 'id': meta['id']}, seconds, ratio, pitch, voice, start, chorus=chorus, max_seconds=max_seconds, full=full)}.mp3"
         if not target.exists():
             raise HTTPException(status_code=500, detail="生成完了但文件不见了")
         safe = re.sub(r'[\\/:*?"<>|]', "_", f"{meta['name']}-{voice}.mp3")
-        return FileResponse(target, media_type="audio/mpeg", filename=safe)
+        headers = {
+            "X-Clip-Start": f"{float(meta.get('clip_start', meta.get('start_at', 0.0)) or 0.0):.2f}",
+            "X-Clip-Seconds": f"{float(meta.get('clip_seconds', meta.get('seconds', seconds)) or seconds):.2f}",
+            "X-Clip-Mode": str(meta.get("mode") or ("chorus" if chorus else "fixed")),
+        }
+        return FileResponse(target, media_type="audio/mpeg", filename=safe, headers=headers)
     except UpstreamBusy:
         raise HTTPException(status_code=503, detail="音乐接口被限流了，过一会儿再点一次（歌名不用换）") from None
     except HTTPException:
