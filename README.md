@@ -1,17 +1,17 @@
 # sing-service
 
-唱歌服务。给它一个歌名，它把歌搜出来、截一段、分离人声、换成你指定的音色、混回去，返回一段 mp3。
+唱歌服务。给它一个歌名，它把歌搜出来、自动找副歌（高潮）段截取、分离人声、换成你指定的音色、混回去，返回一段 mp3。
 
-配合 [astrbot_plugin_sing](https://github.com/2121687933/astrbot_plugin_sing) 使用，机器人就能 `/点歌 晴天`。
+配合 [astrbot_plugin_sing](https://github.com/2121687933/astrbot_plugin_sing) 使用，机器人就能「唱一首晴天」点歌。
 
 ## 它做什么
 
 ```
-歌名 → 网易云搜歌 → 下载 320k mp3 → ffmpeg 截 40 秒 → BS-RoFormer 分离人声
+歌名 → 多平台聚合搜歌 → 下载 320k mp3 → 解码响度包络找副歌（长度动态） → BS-RoFormer 分离人声
      → rvc-next 换成目标音色 → ffmpeg 混回伴奏 → 128k mp3
 ```
 
-整条链路第一次要 80 秒左右，之后命中缓存就是秒回。
+默认开启自动副歌：不指定片段时，服务端用 8kHz 能量包络找全曲最像副歌的连续段，副歌多长就唱多长（默认上限 120 秒，可在请求里用 `max_seconds` 调），不再固定 40 秒。显式传 `start` / `seconds` 或关闭 `chorus` 才走固定片段。传 `full=true` 则从歌头唱到歌尾（最长 10 分钟）。整条链路第一次要 80 秒左右，之后命中缓存就是秒回。
 
 ## 为什么单独做成一个服务
 
@@ -66,12 +66,16 @@ scripts\start-service.vbs         静默启动壳（定时任务用，无黑框�
 | --- | --- | --- |
 | GET | `/health` | 健康检查，返回 rvc/ffmpeg 是否可用、缓存数量 |
 | GET | `/search?name=晴天&limit=12` | 搜歌，返回候选列表和 `picked`（猜你想要的那个） |
-| POST | `/sing?name=晴天&seconds=40&ratio=0.3&pitch=0&voice=xilian` | 直接返回 mp3 文件 |
+| POST | `/sing?name=晴天&chorus=true&max_seconds=120&pitch=0&voice=xilian` | 直接返回 mp3 文件 |
 
 参数：
 
-- `seconds` 唱多久，5–180，默认 40
-- `ratio` 从整首歌的哪个位置开始唱，0–1，默认 0.3（避开前奏）
+- `full=true` 唱整首：从开头切到歌尾，最长 10 分钟（`FULL_MAX_SECONDS = 600`）；响应头 `X-Clip-Mode: full`
+- `chorus=true` 自动找副歌（高潮）段，走动态长度；响应头 `X-Clip-Start`、`X-Clip-Seconds`、`X-Clip-Mode` 给出实际片段起点、秒数和模式（`chorus` / `fixed` / `full`）
+- `max_seconds` 自动副歌最长唱多久，10–180，默认 120
+- `seconds` 固定片段唱多久，5–180，默认 40（`chorus=false` 或给了 `start` 时生效）
+- `ratio` 固定片段从整首歌的哪个位置开始唱，0–1，默认 0.3（避开前奏）
+- `start` 固定片段的绝对起点（秒），给了它就不看 `ratio`
 - `pitch` 升降调，−24 到 +24，默认 0。男声原曲换女声一般给 +12
 - `voice` 音色 id，对应 rvc-next 里装的模型名
 - `refresh=true` 忽略缓存重新生成
