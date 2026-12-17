@@ -42,6 +42,23 @@ uvicorn app:app --host 127.0.0.1 --port 9881
 | `SING_RVC_DIR` | rvc-next 的安装目录（里面要有 `runtime/.venv/Scripts/rvc-next.exe` 或对应路径） |
 | `SING_FFMPEG` | ffmpeg 路径，默认用 PATH 里的 |
 | `SING_FFPROBE` | ffprobe 路径，默认用 PATH 里的 |
+| `SING_PYTHON` | 只给 `scripts/start-service.ps1` 用：指定跑 uvicorn 的 python |
+
+### Windows 上开机自启
+
+```text
+启动唱歌服务.bat                  手动起（幂等，已经在跑就跳过）
+停止唱歌服务.bat                  停（只杀 9881 上的那个 uvicorn）
+scripts\start-service.ps1         实际干活：探活 → 后台拉 uvicorn → 等 /health
+scripts\start-service.vbs         静默启动壳（定时任务用，无黑框）
+```
+
+定时任务 `Sing-Service`（AtLogOn，最高权限）调用 `scripts/start-service.vbs`，
+和 `TTS-RVC-Tunnel`（SSH 反向隧道）配套：**隧道会自己重连，本机服务不会，
+所以服务必须有自启，否则重启后插件只会拿到 `Server disconnected`。**
+
+> 注意：`.vbs` 必须存成 UTF-16LE；存成 UTF-8（带 BOM）时 `wscript.exe` 会报
+> 「无效字符」并退出码 1。
 
 ## 接口
 
@@ -61,7 +78,23 @@ uvicorn app:app --host 127.0.0.1 --port 9881
 
 ## 关于音源
 
-只用网易云的公开接口。有些歌（尤其版权在别家的）搜不到原唱，会拿到翻唱版本——翻唱一样是完整人声+伴奏，翻出来效果没差。
+支持五个源：网易云、JOOX、酷我、酷狗、汽水音乐（`qishui`）。`music-api.gdstudio.xyz` 只认网易云 / JOOX；酷我、酷狗、汽水走各自的公开接口。
+
+- 汽水音乐没有公开的官方搜索（`/luna/*` 需要签名），搜歌走公开目录接口，结果多为翻唱、纯音等 UGC 内容，不一定有原唱；
+- 汽水音频地址走免签名的 H5 SEO 接口，失败时退回分享页的试听片段；
+- 公开接口会限流，遇到 429/5xx 会自动退避重试；某个源不可用时会自动跳过，不影响其他源。
+
+## 限流与重试
+
+接口和 CDN 对突发请求很敏感，直接连点几次会收到 `HTTP 429 Too Many Requests`。服务里做了三层防护：
+
+- 出口请求遇到 429/5xx 自动退避重试 3 次（服务端给了 `Retry-After` 就按它等）；
+- 搜索结果缓存 10 分钟、直链缓存 5 分钟，插件的 `/search` 和随后的 `/sing` 只打一次接口；
+- 重试仍失败时返回 `503`，detail 是「音乐接口被限流了，过一会儿再点一次（歌名不用换）」，不再是英文报错。
+
+直链过期（403/404）会丢掉缓存并重新解析一次再下，仍失败才报「音源链接失效了，再点一次就好」。
+
+排查时看 `logs/sing-9881.out.log` 里的 `[music] ...` 行，能看到是哪一步、哪个源、第几次重试失败。
 
 ## 缓存
 
